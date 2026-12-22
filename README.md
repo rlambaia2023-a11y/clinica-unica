@@ -304,3 +304,11 @@ fbbrmuseia.
   usuarios ignorados; idempotente por `base44Id` e por dose, com
   backup antes de gravar) e formulário de importação dos 5 CSVs
   na seção Tirzepatida da área do profissional
+
+## v1.6 — código de confirmação em "Minhas consultas" (22/12/2026)
+
+- Telefone sozinho não mostra mais nome, motivo nem link do Meet: a paciente pede um código de 6 números, enviado ao telefone (WhatsApp configurado) ou ao e-mail já cadastrado (Brevo, se configurado), válido por 10 minutos e com até 5 tentativas. Só o hash do código fica gravado (`codigosAcesso`, coleção aditiva).
+- Confirmar/cancelar exigem o token da sessão validada pelo código, preso ao telefone da consulta; o número sequencial do agendamento sozinho não confirma nada. A disponibilidade pública também não devolve mais o id de quem ocupou o horário.
+- `/api/health` público só devolve `ok`, serviço e versão, sem contagens clínicas.
+- Sem canal de envio configurado, o sistema avisa com honestidade que não enviou, em vez de fingir envio ou abrir os dados. Para ligar: WhatsApp (CallMeBot ou oficial com `WHATSAPP_TEMPLATE_CODIGO`) e/ou `BREVO_API_KEY` + `EMAIL_REMETENTE`.
+- Testes: `npm test` (dados fictícios locais, canal simulado, nenhuma mensagem real).

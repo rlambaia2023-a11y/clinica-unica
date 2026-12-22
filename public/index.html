@@ -70,10 +70,16 @@
 
 <section id="aba-meus" class="aba escondido">
   <h2>Minhas consultas</h2>
+  <p>Por segurança, o telefone sozinho não mostra suas consultas. Informe seu WhatsApp, receba um código de confirmação no telefone ou e-mail já cadastrado e digite o código para ver e confirmar suas consultas. O código vale por 10 minutos.</p>
   <div class="linha">
-    <input id="buscaTel" placeholder="Seu WhatsApp com DDD">
-    <button id="btnBuscar">Buscar</button>
+    <input id="buscaTel" placeholder="Seu WhatsApp com DDD" autocomplete="tel">
+    <button id="btnPedirCodigo" type="button">Enviar código</button>
   </div>
+  <div class="linha">
+    <input id="codigoAcesso" placeholder="Código de 6 números" inputmode="numeric" autocomplete="one-time-code">
+    <button id="btnBuscar" type="button">Ver minhas consultas</button>
+  </div>
+  <p id="resultadoCodigo" class="resposta"></p>
   <div id="listaMeus"></div>
 </section>
 

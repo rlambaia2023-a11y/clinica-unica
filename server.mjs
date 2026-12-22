@@ -1,4 +1,8 @@
-// Clínica Única v1.5 — modo real, Gineco primeiro + módulo Tirzepatida + cadastro de locais.
+// Clínica Única v1.6 — modo real, Gineco primeiro + módulo Tirzepatida + cadastro de locais.
+// v1.6: "Minhas consultas" exige código de confirmação enviado ao telefone
+// ou e-mail já cadastrado (prazo de 10 min, até 5 tentativas); telefone
+// sozinho não mostra nome, motivo nem link do Meet; confirmar exige o
+// token da sessão validada pelo código; health público só diz ok/versão.
 // v1.4 acrescenta a importação Tirzepatida pela página (POST /api/tirz/importar),
 // só para a profissional logada, com backup antes de gravar. Ainda sem deploy.
 // Módulo Tirzepatida (código próprio, sem copiar o Base44): coleções
@@ -100,7 +104,7 @@ function seed() {
       fotoAutorizada: true,
       fotoArquivo: null,
       teleconsulta: "Google Meet, gratuito. A profissional cria o Meet grátis na conta dela e cola o link na agenda; a paciente vê o link só na própria consulta online. Criação automática pela conta mh.cuidarsaude@gmail.com ainda não está ligada, porque essa conta ainda não autorizou o acesso no Google.",
-      aviso: "Agendamento real da Gineco. Seus dados (nome, telefone e motivo) ficam só na clínica, para agendamento e lembrete. Você vê suas consultas informando seu WhatsApp em Minhas consultas.",
+      aviso: "Agendamento real da Gineco. Seus dados (nome, telefone e motivo) ficam só na clínica, para agendamento e lembrete. Você vê suas consultas em Minhas consultas com um código de confirmação enviado ao seu telefone ou e-mail já cadastrado.",
       privacidade: "Dados de paciente não são vendidos nem compartilhados. Prontuário só é visto pela profissional logada.",
     },
     profissionais: [
@@ -131,6 +135,9 @@ function seed() {
     tirzMovimentacoes: [],
     tirzPesos: [],
     tirzFotos: [],
+    // Códigos de acesso de "Minhas consultas": só o hash do código,
+    // nunca o código em texto aberto. Coleção aditiva (v1.6).
+    codigosAcesso: [],
     contador: 1,
   };
 }
@@ -224,7 +231,7 @@ function tirzResumo() {
 }
 function migrar(d) {
   let mudou = false;
-  for (const chave of ["agendamentos", "listaEspera", "prontuarios", "usuariosProfissionais", "pacientes", "evolucoes", "anamneses", "procedimentos", "planosTratamento", "prescricoes", "tirzClientes", "tirzEstoque", "tirzMovimentacoes", "tirzPesos", "tirzFotos"]) {
+  for (const chave of ["agendamentos", "listaEspera", "prontuarios", "usuariosProfissionais", "pacientes", "evolucoes", "anamneses", "procedimentos", "planosTratamento", "prescricoes", "tirzClientes", "tirzEstoque", "tirzMovimentacoes", "tirzPesos", "tirzFotos", "codigosAcesso"]) {
     if (!Array.isArray(d[chave])) { d[chave] = []; mudou = true; }
   }
   // Fichas a partir de agendamentos antigos: um paciente por telefone.
@@ -246,6 +253,9 @@ function migrar(d) {
   if (!Array.isArray(d.tiposConsulta)) { d.tiposConsulta = seed().tiposConsulta; mudou = true; }
   if (!d.configHorarios) { d.configHorarios = CONFIG_HORARIOS_PADRAO; mudou = true; }
   if (!d.usuariosProfissionais) { d.usuariosProfissionais = []; mudou = true; }
+  if (d.clinica && typeof d.clinica.aviso === "string" && d.clinica.aviso.includes("informando seu WhatsApp em Minhas consultas")) {
+    d.clinica.aviso = seed().clinica.aviso; mudou = true;
+  }
   if (d.clinica && typeof d.clinica.aviso === "string" && d.clinica.aviso.startsWith("Demonstração")) {
     d.clinica.aviso = seed().clinica.aviso; d.clinica.privacidade = seed().clinica.privacidade; d.clinica.duracaoMinutos = 60; mudou = true;
   }
@@ -282,7 +292,7 @@ function slots(profissionalId, data, localId) {
   const local = localId || "online";
   return horariosPara(local, data).map((hora) => {
     const ocupado = db.agendamentos.find((a) => a.profissionalId === profissionalId && a.data === data && a.hora === hora && a.localId === local && a.status !== "cancelado");
-    return { hora, livre: !ocupado, agendamentoId: ocupado?.id || null };
+    return { hora, livre: !ocupado };
   });
 }
 function localReservavel(localId) {
@@ -366,6 +376,80 @@ async function enviarWhatsApp(telefone, mensagem) {
   }
   return { enviado: false, provedor: "", motivo: "WhatsApp não configurado. Defina WHATSAPP_PROVIDER (meta ou callmebot) e as credenciais dele nas variáveis." };
 }
+
+// ---- Código de confirmação de "Minhas consultas" (v1.6) ----
+// Telefone sozinho não prova nada: quem pede o código recebe um código de
+// 6 números no telefone ou e-mail já cadastrado. O código vale 10 minutos,
+// aceita até 5 tentativas e só o hash fica gravado. Depois de validado,
+// vale um token de sessão aleatório (30 min, só em memória) preso àquele
+// telefone; confirmar/cancelar exigem esse token e a consulta precisa ser
+// do mesmo telefone. Respostas de pedido de código são genéricas: nunca
+// dizem se o telefone existe ou não.
+const CODIGO_VALIDADE_MS = 10 * 60 * 1000;
+const CODIGO_MAX_TENTATIVAS = 5;
+const CODIGO_INTERVALO_ENVIO_MS = 60 * 1000;
+const CODIGO_MAX_ENVIOS_HORA = 3;
+const sessoesPaciente = new Map();
+const pedidosCodigoPorIp = new Map();
+function hashCodigo(telefoneDigitos, codigoTexto, sal) {
+  return crypto.createHash("sha256").update(`${sal}:${telefoneDigitos}:${codigoTexto}`).digest("hex");
+}
+function canalCodigoConfigurado() {
+  const whatsapp = (process.env.WHATSAPP_PROVIDER === "callmebot" && Boolean(process.env.WHATSAPP_APIKEY)) ||
+    (process.env.WHATSAPP_PROVIDER === "meta" && Boolean(process.env.WHATSAPP_TOKEN && process.env.WHATSAPP_PHONE_ID && process.env.WHATSAPP_TEMPLATE_CODIGO));
+  const email = Boolean(process.env.BREVO_API_KEY && process.env.EMAIL_REMETENTE);
+  return { whatsapp, email, algum: whatsapp || email };
+}
+async function enviarCodigoWhatsApp(telefone, codigoTexto) {
+  const mensagem = `Clínica Única: seu código de confirmação para ver suas consultas é ${codigoTexto}. Ele vale por 10 minutos. Não compartilhe este código.`;
+  if (process.env.WHATSAPP_PROVIDER === "callmebot") {
+    if (!process.env.WHATSAPP_APIKEY) return { enviado: false, motivo: "CallMeBot não configurado." };
+    try {
+      const base = process.env.WHATSAPP_CALLMEBOT_URL || "https://api.callmebot.com/whatsapp.php";
+      const r = await fetch(`${base}?phone=${encodeURIComponent(soDigitos(telefone))}&text=${encodeURIComponent(mensagem)}&apikey=${encodeURIComponent(process.env.WHATSAPP_APIKEY)}`);
+      const texto = await r.text();
+      if (!r.ok || texto.toLowerCase().includes("error")) return { enviado: false, motivo: "CallMeBot devolveu erro." };
+      return { enviado: true };
+    } catch { return { enviado: false, motivo: "Falha ao chamar o CallMeBot." }; }
+  }
+  if (process.env.WHATSAPP_PROVIDER === "meta") {
+    if (!process.env.WHATSAPP_TOKEN || !process.env.WHATSAPP_PHONE_ID || !process.env.WHATSAPP_TEMPLATE_CODIGO) return { enviado: false, motivo: "WhatsApp oficial sem template de código configurado (WHATSAPP_TEMPLATE_CODIGO)." };
+    try {
+      const r = await fetch(`https://graph.facebook.com/v19.0/${process.env.WHATSAPP_PHONE_ID}/messages`, {
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.WHATSAPP_TOKEN}` },
+        body: JSON.stringify({ messaging_product: "whatsapp", to: soDigitos(telefone), type: "template", template: { name: process.env.WHATSAPP_TEMPLATE_CODIGO, language: { code: "pt_BR" }, components: [{ type: "body", parameters: [{ type: "text", text: codigoTexto }] }] } }),
+      });
+      if (!r.ok) return { enviado: false, motivo: "WhatsApp oficial devolveu erro." };
+      return { enviado: true };
+    } catch { return { enviado: false, motivo: "Falha ao chamar o WhatsApp oficial." }; }
+  }
+  return { enviado: false, motivo: "WhatsApp não configurado." };
+}
+async function enviarCodigoEmail(email, codigoTexto) {
+  if (!process.env.BREVO_API_KEY || !process.env.EMAIL_REMETENTE) return { enviado: false, motivo: "E-mail de código não configurado (BREVO_API_KEY e EMAIL_REMETENTE)." };
+  try {
+    const base = process.env.BREVO_API_URL || "https://api.brevo.com/v3/smtp/email";
+    const r = await fetch(base, {
+      method: "POST", headers: { "Content-Type": "application/json", "api-key": process.env.BREVO_API_KEY },
+      body: JSON.stringify({ sender: { email: process.env.EMAIL_REMETENTE, name: "Clínica Única" }, to: [{ email }], subject: "Seu código de confirmação — Clínica Única", textContent: `Seu código de confirmação para ver suas consultas na Clínica Única é ${codigoTexto}. Ele vale por 10 minutos. Não compartilhe este código.` }),
+    });
+    if (!r.ok) return { enviado: false, motivo: "O serviço de e-mail devolveu erro." };
+    return { enviado: true };
+  } catch { return { enviado: false, motivo: "Falha ao chamar o serviço de e-mail." }; }
+}
+function sessaoPaciente(token) {
+  if (!token) return null;
+  const sessao = sessoesPaciente.get(String(token));
+  if (!sessao || sessao.expiraEm < Date.now()) { sessoesPaciente.delete(String(token)); return null; }
+  return sessao;
+}
+function consultaDaPaciente(a) {
+  return { id: a.id, codigo: a.codigo, nome: a.nome, profissionalId: a.profissionalId, data: a.data, hora: a.hora, tipoConsulta: a.tipoConsulta || "", modalidade: a.modalidade || "", localId: a.localId, linkMeet: a.linkMeet || "", motivo: a.motivo || "", status: a.status };
+}
+function consultasDoTelefone(telefoneDigitos) {
+  return db.agendamentos.filter((a) => soDigitos(a.telefone) === telefoneDigitos).sort((a, b) => (a.data + a.hora).localeCompare(b.data + b.hora)).map(consultaDaPaciente);
+}
+
 function textoLembrete(a) {
   const prof = db.profissionais.find((p) => p.id === a.profissionalId);
   const local = a.localId === "online" ? "online (Google Meet)" : (db.clinica.locais || []).find((l) => l.id === a.localId)?.nome || "";
@@ -378,7 +462,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
   const rota = url.pathname;
 
-  if (rota === "/api/health") return enviar(res, 200, { ok: true, servico: "clinica-unica", versao: "v1.5", modo: "real", ia_configurada: Boolean(process.env.GEMINI_API_KEY), modelo_ia: MODELO_IA, cache_ia: cacheIA.size, agendamentos: db.agendamentos.length, pacientes: (db.pacientes || []).length, prescricoes: (db.prescricoes || []).length, tiposPrescricao: TIPOS_PRESCRICAO, area_profissional_protegida: true, login_profissional_tem_conta: db.usuariosProfissionais.length > 0, whatsapp_provedor: process.env.WHATSAPP_PROVIDER || "nao_configurado", tirz: { clientes: (db.tirzClientes || []).length, estoque: (db.tirzEstoque || []).length, movimentacoes: (db.tirzMovimentacoes || []).length, pesos: (db.tirzPesos || []).length, fotos: (db.tirzFotos || []).length } });
+  if (rota === "/api/health") return enviar(res, 200, { ok: true, servico: "clinica-unica", versao: "v1.6" });
   if (rota === "/api/clinica") {
     const { whatsappInterno, ...clinicaPublica } = db.clinica;
     return enviar(res, 200, { clinica: clinicaPublica, profissionais: db.profissionais, especialidades: [...new Set(db.profissionais.map((p) => p.especialidade))], tiposConsulta: db.tiposConsulta || [], duracaoMinutos: (db.configHorarios && db.configHorarios.duracaoMinutos) || 60 });
@@ -420,8 +504,70 @@ const server = http.createServer(async (req, res) => {
     return enviar(res, 200, { ok: true, slots: slots(prof, data, local) });
   }
   if (rota === "/api/meus-agendamentos") {
-    const tel = (url.searchParams.get("telefone") || "").replace(/\D/g, "");
-    return enviar(res, 200, { ok: true, agendamentos: db.agendamentos.filter((a) => a.telefone.replace(/\D/g, "") === tel).sort((a, b) => (a.data + a.hora).localeCompare(b.data + b.hora)) });
+    // Fechado na v1.6: telefone sozinho não mostra mais nenhuma consulta.
+    return enviar(res, 401, { ok: false, erro: "Para ver suas consultas, peça o código de confirmação em Minhas consultas. O telefone sozinho não mostra nome, motivo nem link da consulta." });
+  }
+  if (req.method === "POST" && rota === "/api/minhas-consultas/codigo") {
+    const b = await lerCorpo(req);
+    const tel = soDigitos(b.telefone);
+    const generica = { ok: true, mensagem: "Se houver consulta para esse telefone, enviamos um código de confirmação para o telefone ou e-mail já cadastrado. Ele vale por 10 minutos." };
+    if (tel.length < 10) return enviar(res, 400, { ok: false, erro: "Informe seu WhatsApp com DDD para receber o código." });
+    const canal = canalCodigoConfigurado();
+    if (!canal.algum) return enviar(res, 503, { ok: false, erro: "O envio do código de confirmação ainda não está configurado nesta clínica. Fale com a clínica para ver ou confirmar sua consulta; por segurança, o telefone sozinho não mostra os dados." });
+    const ip = req.socket.remoteAddress || "";
+    const agora = Date.now();
+    const pedidosIp = (pedidosCodigoPorIp.get(ip) || []).filter((t) => agora - t < 60 * 60 * 1000);
+    if (pedidosIp.length >= 10) return enviar(res, 429, { ok: false, erro: "Muitos pedidos de código. Aguarde um pouco e tente de novo." });
+    pedidosIp.push(agora); pedidosCodigoPorIp.set(ip, pedidosIp);
+    if (!Array.isArray(db.codigosAcesso)) db.codigosAcesso = [];
+    const registro = db.codigosAcesso.find((r) => r.telefone === tel);
+    const enviosRecentes = registro ? (registro.envios || []).filter((t) => agora - t < 60 * 60 * 1000) : [];
+    if (registro && agora - (registro.enviadoEm || 0) < CODIGO_INTERVALO_ENVIO_MS) return enviar(res, 200, generica);
+    if (enviosRecentes.length >= CODIGO_MAX_ENVIOS_HORA) return enviar(res, 200, generica);
+    const temConsulta = db.agendamentos.some((a) => soDigitos(a.telefone) === tel);
+    if (!temConsulta) return enviar(res, 200, generica);
+    const codigoTexto = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+    const sal = crypto.randomBytes(16).toString("hex");
+    const novo = { telefone: tel, codigoHash: hashCodigo(tel, codigoTexto, sal), sal, expiraEm: agora + CODIGO_VALIDADE_MS, tentativas: 0, enviadoEm: agora, envios: [...enviosRecentes, agora] };
+    if (registro) Object.assign(registro, novo); else db.codigosAcesso.push(novo);
+    salvar();
+    const paciente = pacientePorTelefone(tel);
+    let resultado = { enviado: false };
+    if (canal.whatsapp) resultado = await enviarCodigoWhatsApp(tel, codigoTexto);
+    if (!resultado.enviado && canal.email && paciente?.email) resultado = await enviarCodigoEmail(paciente.email, codigoTexto);
+    if (!resultado.enviado) {
+      // Sem fingir envio: invalida o código que não chegou.
+      novo.expiraEm = 0; salvar();
+      return enviar(res, 503, { ok: false, erro: "Não conseguimos enviar o código agora. Tente de novo em alguns minutos ou fale com a clínica." });
+    }
+    return enviar(res, 200, generica);
+  }
+  if (req.method === "POST" && rota === "/api/minhas-consultas/acessar") {
+    const b = await lerCorpo(req);
+    const tel = soDigitos(b.telefone);
+    const codigoTexto = String(b.codigo || "").replace(/\D/g, "");
+    const registro = (db.codigosAcesso || []).find((r) => r.telefone === tel);
+    const invalido = () => enviar(res, 401, { ok: false, erro: "Código inválido ou vencido. Peça um novo código e tente de novo." });
+    if (!registro || !codigoTexto) return invalido();
+    if (registro.expiraEm < Date.now() || registro.tentativas >= CODIGO_MAX_TENTATIVAS) return invalido();
+    const esperado = Buffer.from(registro.codigoHash, "hex");
+    const recebido = Buffer.from(hashCodigo(tel, codigoTexto, registro.sal), "hex");
+    if (esperado.length !== recebido.length || !crypto.timingSafeEqual(esperado, recebido)) {
+      registro.tentativas += 1;
+      if (registro.tentativas >= CODIGO_MAX_TENTATIVAS) registro.expiraEm = 0;
+      salvar();
+      return invalido();
+    }
+    registro.expiraEm = 0; registro.tentativas = CODIGO_MAX_TENTATIVAS; salvar();
+    const token = crypto.randomBytes(32).toString("hex");
+    sessoesPaciente.set(token, { telefone: tel, expiraEm: Date.now() + 30 * 60 * 1000 });
+    return enviar(res, 200, { ok: true, token, agendamentos: consultasDoTelefone(tel) });
+  }
+  if (req.method === "POST" && rota === "/api/minhas-consultas/lista") {
+    const b = await lerCorpo(req);
+    const sessao = sessaoPaciente(b.token);
+    if (!sessao) return enviar(res, 401, { ok: false, erro: "Sessão vencida. Peça um novo código de confirmação." });
+    return enviar(res, 200, { ok: true, agendamentos: consultasDoTelefone(sessao.telefone) });
   }
   if (rota === "/api/profissional/eu") {
     const s = sessaoProfissional(req);
@@ -493,22 +639,26 @@ const server = http.createServer(async (req, res) => {
     return enviar(res, 201, { ok: true, agendamento: ag });
   }
   if (req.method === "POST" && rota === "/api/confirmar") {
-    const { id } = await lerCorpo(req);
-    const ag = db.agendamentos.find((a) => a.id === Number(id));
-    if (!ag) return enviar(res, 404, { ok: false, erro: "Agendamento não encontrado." });
+    const b = await lerCorpo(req);
+    const sessao = sessaoPaciente(b.token);
+    if (!sessao) return enviar(res, 401, { ok: false, erro: "Confirme pelo código de confirmação em Minhas consultas. O número do agendamento sozinho não confirma a consulta." });
+    const ag = db.agendamentos.find((a) => a.id === Number(b.id) && soDigitos(a.telefone) === sessao.telefone);
+    if (!ag) return enviar(res, 404, { ok: false, erro: "Agendamento não encontrado para este telefone." });
     ag.status = "confirmado"; salvar();
-    return enviar(res, 200, { ok: true, agendamento: ag });
+    return enviar(res, 200, { ok: true, agendamento: consultaDaPaciente(ag) });
   }
   if (req.method === "POST" && rota === "/api/cancelar") {
-    const { id } = await lerCorpo(req);
+    const b = await lerCorpo(req);
+    const sessao = sessaoPaciente(b.token);
+    if (!sessao) return enviar(res, 401, { ok: false, erro: "Entre pelo código de confirmação em Minhas consultas para mexer na sua consulta." });
     if (db.clinica.politicaCancelamento === "sem_cancelamento") return enviar(res, 403, { ok: false, erro: db.clinica.politicaCancelamentoTexto });
-    const ag = db.agendamentos.find((a) => a.id === Number(id));
-    if (!ag) return enviar(res, 404, { ok: false, erro: "Agendamento não encontrado." });
+    const ag = db.agendamentos.find((a) => a.id === Number(b.id) && soDigitos(a.telefone) === sessao.telefone);
+    if (!ag) return enviar(res, 404, { ok: false, erro: "Agendamento não encontrado para este telefone." });
     ag.status = "cancelado";
     const espera = db.listaEspera.find((e) => e.profissionalId === ag.profissionalId && e.data === ag.data && e.hora === ag.hora && e.status === "aguardando");
     if (espera) { espera.status = "vaga_liberada"; }
     salvar();
-    return enviar(res, 200, { ok: true, agendamento: ag, vagaLiberadaPara: espera || null });
+    return enviar(res, 200, { ok: true, agendamento: consultaDaPaciente(ag), vagaLiberada: Boolean(espera) });
   }
   if (req.method === "POST" && rota === "/api/lista-espera") {
     const b = await lerCorpo(req);
@@ -849,4 +999,5 @@ const server = http.createServer(async (req, res) => {
   fs.createReadStream(file).pipe(res);
 });
 
-server.listen(PORT, () => console.log(`Clínica Única v1.5 em http://localhost:${PORT}`));
+server.listen(PORT, () => console.log(`Clínica Única v1.6 em http://localhost:${PORT}`));
+

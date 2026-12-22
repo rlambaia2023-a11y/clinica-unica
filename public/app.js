@@ -118,20 +118,42 @@ $("btnOuvir").onclick = () => {
   const fala = new SpeechSynthesisUtterance(ultimoTextoConfirmacao); fala.lang = "pt-BR"; speechSynthesis.speak(fala);
 };
 
-$("btnBuscar").onclick = async () => {
-  const d = await api(`/api/meus-agendamentos?telefone=${encodeURIComponent($("buscaTel").value)}`);
-  $("listaMeus").innerHTML = (d.agendamentos || []).map((a) => {
+// Token da sessão validada pelo código: fica só na memória da página,
+// nunca gravado no aparelho. Sem código, nada da consulta aparece.
+let tokenMinhasConsultas = "";
+const escHtml = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function mostrarMinhasConsultas(lista) {
+  $("listaMeus").innerHTML = (lista || []).map((a) => {
     const prof = profissionais.find((p) => p.id === a.profissionalId);
-    const botaoCancelar = clinicaInfo.politicaCancelamento === "sem_cancelamento" ? `<br>${clinicaInfo.politicaCancelamentoTexto}` : ` <button onclick="acao(${a.id},'cancelar')">Cancelar</button>`;
-    const meet = a.modalidade === "Online" ? (a.linkMeet ? `<br><a href="${a.linkMeet}" target="_blank" rel="noopener">Entrar na teleconsulta (Google Meet)</a>` : `<br>O link do Google Meet aparece aqui antes da consulta.`) : "";
+    const botaoCancelar = clinicaInfo.politicaCancelamento === "sem_cancelamento" ? `<br>${escHtml(clinicaInfo.politicaCancelamentoTexto)}` : ` <button onclick="acao(${a.id},'cancelar')">Cancelar</button>`;
+    const meet = a.modalidade === "Online" ? (a.linkMeet ? `<br><a href="${escHtml(a.linkMeet)}" target="_blank" rel="noopener">Entrar na teleconsulta (Google Meet)</a>` : `<br>O link do Google Meet aparece aqui antes da consulta.`) : "";
     const local = (clinicaInfo.locais || []).find((l) => l.id === a.localId)?.nome || (a.localId === "online" ? "Online" : "");
-    return `<div class="item"><strong>${prof?.nome}</strong> — ${a.tipoConsulta || ""} — ${a.modalidade || ""} — ${local} — ${a.data} às ${a.hora} — ${a.status}<br>Código: ${a.codigo} · Agendamento nº ${a.id}${meet}<br><button onclick="acao(${a.id},'confirmar')">Confirmar</button>${botaoCancelar}</div>`;
-  }).join("") || "<p>Nenhuma consulta encontrada para esse WhatsApp.</p>";
+    return `<div class="item"><strong>${escHtml(prof?.nome || "")}</strong> — ${escHtml(a.tipoConsulta)} — ${escHtml(a.modalidade)} — ${escHtml(local)} — ${escHtml(a.data)} às ${escHtml(a.hora)} — ${escHtml(a.status)}${a.motivo ? `<br>Motivo: ${escHtml(a.motivo)}` : ""}${meet}<br><button onclick="acao(${a.id},'confirmar')">Confirmar presença</button>${botaoCancelar}</div>`;
+  }).join("") || "<p>Nenhuma consulta encontrada para esse telefone.</p>";
+}
+$("btnPedirCodigo").onclick = async () => {
+  tokenMinhasConsultas = ""; $("listaMeus").innerHTML = "";
+  const d = await api("/api/minhas-consultas/codigo", "POST", { telefone: $("buscaTel").value });
+  $("resultadoCodigo").textContent = d.ok ? d.mensagem : d.erro;
+};
+$("btnBuscar").onclick = async () => {
+  const d = await api("/api/minhas-consultas/acessar", "POST", { telefone: $("buscaTel").value, codigo: $("codigoAcesso").value });
+  if (!d.ok) { tokenMinhasConsultas = ""; $("listaMeus").innerHTML = ""; $("resultadoCodigo").textContent = d.erro; return; }
+  tokenMinhasConsultas = d.token;
+  $("resultadoCodigo").textContent = "Código aceito. Estas são as suas consultas:";
+  mostrarMinhasConsultas(d.agendamentos);
 };
 window.acao = async (id, tipo) => {
-  const d = await api(`/api/${tipo}`, "POST", { id });
-  alert(d.ok ? (tipo === "cancelar" && d.vagaLiberadaPara ? "Cancelado. A vaga foi liberada para a primeira pessoa da lista de espera." : "Pronto!") : d.erro);
-  $("btnBuscar").click();
+  if (!tokenMinhasConsultas) { alert("Peça o código de confirmação e entre em Minhas consultas primeiro."); return; }
+  const d = await api(`/api/${tipo}`, "POST", { id, token: tokenMinhasConsultas });
+  alert(d.ok ? (tipo === "cancelar" && d.vagaLiberada ? "Cancelado. A vaga foi liberada para a primeira pessoa da lista de espera." : "Pronto! Presença confirmada.") : d.erro);
+  if (d.ok && d.agendamento) {
+    const itens = document.querySelectorAll("#listaMeus .item");
+    // Recarrega a lista com o mesmo token, sem pedir código de novo.
+    const r = await api("/api/minhas-consultas/lista", "POST", { token: tokenMinhasConsultas });
+    if (r.ok) mostrarMinhasConsultas(r.agendamentos);
+    else if (itens.length) $("resultadoCodigo").textContent = "Presença registrada. Para ver a lista atualizada, peça um novo código.";
+  }
 };
 async function carregarLembretesProf() {
   const d = await api("/api/lembretes");
